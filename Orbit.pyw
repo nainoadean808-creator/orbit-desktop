@@ -13,9 +13,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 
-APP_VERSION = '1.5.2'
+APP_VERSION = '1.5.3'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
@@ -101,6 +101,10 @@ class ConversationStore:
                     db.execute('UPDATE conversations SET title=? WHERE id=?', (content[:35].replace('\n', ' ').strip(), cid))
             db.execute('UPDATE conversations SET updated_at=? WHERE id=?', (now, cid))
 
+    def rename(self, cid, title):
+        with self.connect() as db:
+            db.execute('UPDATE conversations SET title=? WHERE id=?', (title, cid))
+
     def delete(self, cid):
         with self.connect() as db:
             db.execute('DELETE FROM conversations WHERE id=?', (cid,))
@@ -129,8 +133,9 @@ class Orbit:
         self.updates_status = tk.StringVar(value='Ready to check for updates')
         self.store = ConversationStore()
         conversations = self.store.list()
-        self.conversation_id = conversations[0][0] if conversations else self.store.new()
-        self.turns = self.store.messages(self.conversation_id)
+        # None means a new, unsaved draft. Don't create a record until the first message.
+        self.conversation_id = conversations[0][0] if conversations else None
+        self.turns = self.store.messages(self.conversation_id) if self.conversation_id else []
         self.chat_history = self.model_history()
         self.events = queue.Queue()
         self.busy = False
@@ -153,15 +158,14 @@ class Orbit:
         top.pack(fill='x', padx=23, pady=(27, 36))
         label(top, 'orbit', size=22, weight='bold').pack(anchor='w')
         label(top, 'DESKTOP ASSISTANT', size=8, color=FAINT).pack(anchor='w', pady=(3, 0))
-        self.nav_chat = self.nav_item('  Chat', self.show_chat)
+        # One primary action rather than separate chat-management buttons.
         self.nav_item('  + New chat', self.new_chat)
         label(self.sidebar, 'RECENT', size=9, color=FAINT).pack(anchor='w', padx=23, pady=(27, 8))
         self.chat_list = tk.Frame(self.sidebar, bg=SIDE)
         self.chat_list.pack(fill='x', padx=11)
         self.refresh_chat_list()
-        self.nav_item('  Delete current chat', self.delete_chat)
-        self.nav_settings = self.nav_item('  Settings', self.show_settings)
         tk.Frame(self.sidebar, bg=SIDE).pack(fill='both', expand=True)
+        self.nav_settings = self.nav_item('  Settings', self.show_settings)
         foot = tk.Frame(self.sidebar, bg=SIDE)
         foot.pack(fill='x', padx=22, pady=24)
         self.side_status = label(foot, '●  Local assistant', size=9, color=ACCENT)
@@ -184,16 +188,54 @@ class Orbit:
                 for who, content in self.turns if who in ('You', 'Orbit')][-20:]
 
     def refresh_chat_list(self):
-        for w in self.chat_list.winfo_children():
-            w.destroy()
+        for widget in self.chat_list.winfo_children():
+            widget.destroy()
         for cid, title in self.store.list()[:12]:
             chosen = cid == self.conversation_id
-            tk.Button(self.chat_list, text='  ' + title, anchor='w',
+            row = tk.Frame(self.chat_list, bg=INPUT if chosen else SIDE)
+            row.pack(fill='x', pady=2)
+            tk.Button(row, text=title, anchor='w',
                       command=lambda x=cid: self.open_chat(x),
-                      relief='flat', bd=0, padx=8, pady=8,
+                      relief='flat', bd=0, padx=10, pady=9,
                       bg=INPUT if chosen else SIDE, fg=TEXT if chosen else MUTED,
                       activebackground=INPUT, activeforeground=TEXT,
-                      font=(FONT, 9), cursor='hand2').pack(fill='x', pady=1)
+                      font=(FONT, 9), cursor='hand2').pack(side='left', fill='x', expand=True)
+            # The three-dot menu is the only place for renaming or deleting a chat.
+            tk.Button(row, text='⋯', command=lambda x=cid: self.chat_options(x),
+                      relief='flat', bd=0, padx=9, pady=8,
+                      bg=INPUT if chosen else SIDE, fg=MUTED,
+                      activebackground=BORDER, activeforeground=TEXT,
+                      font=(FONT, 12, 'bold'), cursor='hand2').pack(side='right')
+
+    def chat_options(self, cid):
+        menu = tk.Menu(self.root, tearoff=False, bg=PANEL, fg=TEXT,
+                       activebackground=INPUT, activeforeground=TEXT,
+                       relief='flat', bd=1, font=(FONT, 10))
+        menu.add_command(label='Rename', command=lambda: self.rename_chat(cid))
+        menu.add_command(label='Delete', command=lambda: self.delete_chat(cid))
+        x, y = self.root.winfo_pointerxy()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def rename_chat(self, cid):
+        if self.busy:
+            messagebox.showinfo('Orbit', 'Finish the current response first.')
+            return
+        row = next(((key, title) for key, title in self.store.list() if key == cid), None)
+        if not row:
+            return
+        title = simpledialog.askstring('Rename chat', 'Conversation name:',
+                                       initialvalue=row[1], parent=self.root)
+        if title is None:
+            return
+        title = title.strip()
+        if not title:
+            messagebox.showwarning('Rename chat', 'Enter a name for this conversation.')
+            return
+        self.store.rename(cid, title[:100])
+        self.refresh_chat_list()
 
     def open_chat(self, cid):
         if self.busy:
@@ -209,21 +251,31 @@ class Orbit:
         if self.busy:
             messagebox.showinfo('Orbit', 'Finish the current response before creating a chat.')
             return
-        self.open_chat(self.store.new())
+        # An empty draft stays only in memory; clicking New chat repeatedly is safe.
+        self.conversation_id = None
+        self.turns = []
+        self.chat_history = []
+        self.refresh_chat_list()
+        self.show_chat()
 
-    def delete_chat(self):
+    def delete_chat(self, cid):
         if self.busy:
             messagebox.showinfo('Orbit', 'Finish the current response before deleting a chat.')
             return
-        if not messagebox.askyesno('Delete conversation', 'Permanently delete this conversation from this PC?'):
+        if not messagebox.askyesno('Delete conversation',
+                'Permanently delete this conversation from this PC?', parent=self.root):
             return
-        self.store.delete(self.conversation_id)
-        remaining = self.store.list()
-        self.open_chat(remaining[0][0] if remaining else self.store.new())
+        self.store.delete(cid)
+        if self.conversation_id == cid:
+            remaining = self.store.list()
+            if remaining:
+                self.open_chat(remaining[0][0])
+            else:
+                self.new_chat()
+        else:
+            self.refresh_chat_list()
 
     def select_nav(self, is_chat):
-        self.nav_chat.configure(bg=INPUT if is_chat else SIDE,
-                                fg=TEXT if is_chat else MUTED)
         self.nav_settings.configure(bg=SIDE if is_chat else INPUT,
                                     fg=MUTED if is_chat else TEXT)
 
@@ -266,7 +318,8 @@ class Orbit:
         self.chat.tag_configure('thinking_indicator', foreground=ACCENT,
                                 font=(FONT, 10, 'italic'))
         if not self.turns:
-            self.turns.append(('Orbit', 'Hi. What are we working on today?'))
+            # Display a welcome prompt without treating it as a saved AI message.
+            self.insert_turn('Orbit', 'Hi. What are we working on today?')
         for speaker, msg in self.turns:
             self.insert_turn(speaker, msg)
         if self.busy:
@@ -343,6 +396,13 @@ class Orbit:
         if not msg:
             return
         self.prompt.delete('1.0', 'end')
+        # Save a chat only when its first real message is sent.
+        if self.conversation_id is None:
+            try:
+                self.conversation_id = self.store.new()
+            except (OSError, sqlite3.Error) as exc:
+                messagebox.showerror('Chat history', 'Could not create conversation: ' + str(exc))
+                return
         self.turns.append(('You', msg))
         try:
             self.store.append(self.conversation_id, 'You', msg)
