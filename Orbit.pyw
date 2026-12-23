@@ -15,7 +15,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, simpledialog
 
-APP_VERSION = '1.5.3'
+APP_VERSION = '1.5.4'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
@@ -262,16 +262,10 @@ class Orbit:
         if self.busy:
             messagebox.showinfo('Orbit', 'Finish the current response before deleting a chat.')
             return
-        if not messagebox.askyesno('Delete conversation',
-                'Permanently delete this conversation from this PC?', parent=self.root):
-            return
         self.store.delete(cid)
         if self.conversation_id == cid:
-            remaining = self.store.list()
-            if remaining:
-                self.open_chat(remaining[0][0])
-            else:
-                self.new_chat()
+            # After deleting the active chat, open an unsaved blank draft.
+            self.new_chat()
         else:
             self.refresh_chat_list()
 
@@ -317,9 +311,8 @@ class Orbit:
         self.chat.tag_configure('helper', foreground=MUTED)
         self.chat.tag_configure('thinking_indicator', foreground=ACCENT,
                                 font=(FONT, 10, 'italic'))
-        if not self.turns:
-            # Display a welcome prompt without treating it as a saved AI message.
-            self.insert_turn('Orbit', 'Hi. What are we working on today?')
+        # A new chat starts with an empty conversation view, like a fresh chat.
+        # No database row is created until the user actually sends a message.
         for speaker, msg in self.turns:
             self.insert_turn(speaker, msg)
         if self.busy:
