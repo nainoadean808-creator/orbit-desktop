@@ -12,7 +12,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-APP_VERSION = '1.5.0'
+APP_VERSION = '1.5.1'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
@@ -65,6 +65,7 @@ class Orbit:
         self.busy = False
         self.busy_since = 0
         self.active_answer = ''
+        self.thinking_visible = False
         self.pending_message = None
         self.view = None
         self.build_shell()
@@ -143,6 +144,8 @@ class Orbit:
                                 spacing3=8)
         self.chat.tag_configure('error', foreground=DANGER)
         self.chat.tag_configure('helper', foreground=MUTED)
+        self.chat.tag_configure('thinking_indicator', foreground=ACCENT,
+                                font=(FONT, 10, 'italic'))
         self.turns = getattr(self, 'turns', [])
         if not self.turns:
             self.turns.append(('Orbit', 'Hi. What are we working on today?'))
@@ -150,6 +153,8 @@ class Orbit:
             self.insert_turn(speaker, msg)
         if self.busy:
             self.insert_turn('Orbit', self.active_answer, track_stream=True)
+            if not self.active_answer:
+                self.show_thinking_indicator()
         self.chat.configure(state='disabled')
 
         composer = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER,
@@ -186,6 +191,27 @@ class Orbit:
         self.chat.see('end')
         self.chat.configure(state='disabled')
 
+    def show_thinking_indicator(self):
+        """Keep the temporary activity text immediately below Orbit's name."""
+        if self.view != 'chat' or self.active_answer:
+            return
+        self.chat.configure(state='normal')
+        self.chat.insert('end', 'Thinking ·', 'thinking_indicator')
+        self.thinking_visible = True
+        self.chat.see('end')
+        self.chat.configure(state='disabled')
+
+    def clear_thinking_indicator(self):
+        """Remove the placeholder before streaming actual response text."""
+        if self.view != 'chat':
+            return
+        self.chat.configure(state='normal')
+        ranges = self.chat.tag_ranges('thinking_indicator')
+        if ranges:
+            self.chat.delete(ranges[0], ranges[-1])
+        self.chat.configure(state='disabled')
+        self.thinking_visible = False
+
     def enter_key(self, event):
         if event.state & 0x1:  # Shift+Enter is a newline.
             return None
@@ -207,6 +233,7 @@ class Orbit:
         self.pending_message = msg
         self.send_btn.configure(state='disabled')
         self.insert_turn('Orbit', '', track_stream=True)
+        self.show_thinking_indicator()
         model = self.model.get().strip() or DEFAULT_MODEL
         history = self.chat_history[-16:] + [{'role': 'user', 'content': msg}]
 
@@ -254,6 +281,7 @@ class Orbit:
                 if kind == 'chunk':
                     self.active_answer += value
                     if self.view == 'chat':
+                        self.clear_thinking_indicator()
                         self.chat.configure(state='normal')
                         self.chat.insert('end', value, 'message')
                         self.chat.see('end')
@@ -264,10 +292,18 @@ class Orbit:
                     self.finish(True)
         except queue.Empty:
             pass
-        if self.busy and self.view == 'chat':
+        if self.busy and self.view == 'chat' and not self.active_answer:
             elapsed = int(time.monotonic() - self.busy_since)
             dots = '·' * (1 + int(time.monotonic() * 2) % 3)
-            self.status.configure(text=f'Thinking {dots}   {elapsed}s', fg=ACCENT)
+            self.chat.configure(state='normal')
+            ranges = self.chat.tag_ranges('thinking_indicator')
+            if ranges:
+                self.chat.delete(ranges[0], ranges[-1])
+                self.chat.insert('end', f'Thinking {dots}  {elapsed}s', 'thinking_indicator')
+                self.chat.see('end')
+            self.chat.configure(state='disabled')
+        elif self.busy and self.view == 'chat':
+            self.status.configure(text='Responding', fg=MUTED)
         self.root.after(100, self.poll_events)
 
     def finish(self, success, error=''):
@@ -282,6 +318,7 @@ class Orbit:
             answer = self.active_answer + ('\n' if self.active_answer else '') + (error or 'No response received.')
         self.turns.append(('Orbit', answer))
         if self.view == 'chat':
+            self.clear_thinking_indicator()
             self.chat.configure(state='normal')
             if error or not self.active_answer:
                 self.chat.insert('end', error or 'No response received.', 'error')
