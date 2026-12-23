@@ -3,6 +3,9 @@ import hashlib
 import json
 import os
 import queue
+import sqlite3
+import uuid
+from datetime import datetime
 import re
 import threading
 import time
@@ -12,10 +15,12 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-APP_VERSION = '1.5.1'
+APP_VERSION = '1.5.2'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
+DATA_DIR = Path.home() / '.orbit_desktop'
+DB_FILE = DATA_DIR / 'conversations.db'
 
 # Calm, practical interface. No gradients, exaggerated glow, or decorative effects.
 BG = '#111315'
@@ -48,6 +53,68 @@ def label(parent, text='', size=10, color=TEXT, weight='normal', **kw):
                     font=(FONT, size, weight), **kw)
 
 
+class ConversationStore:
+    """Local SQLite store; never sends conversation history to GitHub."""
+    def __init__(self, path=DB_FILE):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS conversations ('
+                       'id TEXT PRIMARY KEY, title TEXT NOT NULL, '
+                       'created_at TEXT NOT NULL, updated_at TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS messages ('
+                       'id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, '
+                       'speaker TEXT NOT NULL, content TEXT NOT NULL, '
+                       'created_at TEXT NOT NULL, '
+                       'FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)')
+            db.execute('CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(conversation_id, id)')
+
+    def connect(self):
+        db = sqlite3.connect(str(self.path), timeout=10)
+        db.execute('PRAGMA foreign_keys=ON')
+        return db
+
+    def new(self):
+        cid = str(uuid.uuid4())
+        now = datetime.now().isoformat(timespec='seconds')
+        with self.connect() as db:
+            db.execute('INSERT INTO conversations VALUES (?, ?, ?, ?)',
+                       (cid, 'New conversation', now, now))
+        return cid
+
+    def list(self):
+        with self.connect() as db:
+            return db.execute('SELECT id, title FROM conversations ORDER BY updated_at DESC, rowid DESC').fetchall()
+
+    def messages(self, cid):
+        with self.connect() as db:
+            return db.execute('SELECT speaker, content FROM messages WHERE conversation_id=? ORDER BY id', (cid,)).fetchall()
+
+    def append(self, cid, who, content):
+        now = datetime.now().isoformat(timespec='seconds')
+        with self.connect() as db:
+            db.execute('INSERT INTO messages(conversation_id,speaker,content,created_at) VALUES (?,?,?,?)',
+                       (cid, who, content, now))
+            if who == 'You':
+                title = db.execute('SELECT title FROM conversations WHERE id=?', (cid,)).fetchone()
+                if title and title[0] == 'New conversation':
+                    db.execute('UPDATE conversations SET title=? WHERE id=?', (content[:35].replace('\n', ' ').strip(), cid))
+            db.execute('UPDATE conversations SET updated_at=? WHERE id=?', (now, cid))
+
+    def delete(self, cid):
+        with self.connect() as db:
+            db.execute('DELETE FROM conversations WHERE id=?', (cid,))
+
+    def size_bytes(self):
+        # Physical DB size; may include reusable space after deletions.
+        return sum(p.stat().st_size for p in [self.path, Path(str(self.path)+'-wal'), Path(str(self.path)+'-shm')]
+                   if p.exists())
+
+
+def readable_size(n):
+    return f'{n / (1024*1024):.2f} MB' if n >= 1024*1024 else f'{n / 1024:.1f} KB'
+
+
 class Orbit:
     def __init__(self, root):
         self.root = root
@@ -60,7 +127,11 @@ class Orbit:
         self.manifest = tk.StringVar(value=self.settings.get('update_manifest') or DEFAULT_MANIFEST)
         self.auto_updates = tk.BooleanVar(value=self.settings.get('auto_check_updates', True))
         self.updates_status = tk.StringVar(value='Ready to check for updates')
-        self.chat_history = []
+        self.store = ConversationStore()
+        conversations = self.store.list()
+        self.conversation_id = conversations[0][0] if conversations else self.store.new()
+        self.turns = self.store.messages(self.conversation_id)
+        self.chat_history = self.model_history()
         self.events = queue.Queue()
         self.busy = False
         self.busy_since = 0
@@ -83,6 +154,12 @@ class Orbit:
         label(top, 'orbit', size=22, weight='bold').pack(anchor='w')
         label(top, 'DESKTOP ASSISTANT', size=8, color=FAINT).pack(anchor='w', pady=(3, 0))
         self.nav_chat = self.nav_item('  Chat', self.show_chat)
+        self.nav_item('  + New chat', self.new_chat)
+        label(self.sidebar, 'RECENT', size=9, color=FAINT).pack(anchor='w', padx=23, pady=(27, 8))
+        self.chat_list = tk.Frame(self.sidebar, bg=SIDE)
+        self.chat_list.pack(fill='x', padx=11)
+        self.refresh_chat_list()
+        self.nav_item('  Delete current chat', self.delete_chat)
         self.nav_settings = self.nav_item('  Settings', self.show_settings)
         tk.Frame(self.sidebar, bg=SIDE).pack(fill='both', expand=True)
         foot = tk.Frame(self.sidebar, bg=SIDE)
@@ -101,6 +178,48 @@ class Orbit:
                         activeforeground=TEXT, font=(FONT, 11), cursor='hand2')
         btn.pack(fill='x')
         return btn
+
+    def model_history(self):
+        return [{'role': 'user' if who == 'You' else 'assistant', 'content': content}
+                for who, content in self.turns if who in ('You', 'Orbit')][-20:]
+
+    def refresh_chat_list(self):
+        for w in self.chat_list.winfo_children():
+            w.destroy()
+        for cid, title in self.store.list()[:12]:
+            chosen = cid == self.conversation_id
+            tk.Button(self.chat_list, text='  ' + title, anchor='w',
+                      command=lambda x=cid: self.open_chat(x),
+                      relief='flat', bd=0, padx=8, pady=8,
+                      bg=INPUT if chosen else SIDE, fg=TEXT if chosen else MUTED,
+                      activebackground=INPUT, activeforeground=TEXT,
+                      font=(FONT, 9), cursor='hand2').pack(fill='x', pady=1)
+
+    def open_chat(self, cid):
+        if self.busy:
+            messagebox.showinfo('Orbit', 'Finish the current response before switching chats.')
+            return
+        self.conversation_id = cid
+        self.turns = self.store.messages(cid)
+        self.chat_history = self.model_history()
+        self.refresh_chat_list()
+        self.show_chat()
+
+    def new_chat(self):
+        if self.busy:
+            messagebox.showinfo('Orbit', 'Finish the current response before creating a chat.')
+            return
+        self.open_chat(self.store.new())
+
+    def delete_chat(self):
+        if self.busy:
+            messagebox.showinfo('Orbit', 'Finish the current response before deleting a chat.')
+            return
+        if not messagebox.askyesno('Delete conversation', 'Permanently delete this conversation from this PC?'):
+            return
+        self.store.delete(self.conversation_id)
+        remaining = self.store.list()
+        self.open_chat(remaining[0][0] if remaining else self.store.new())
 
     def select_nav(self, is_chat):
         self.nav_chat.configure(bg=INPUT if is_chat else SIDE,
@@ -146,7 +265,6 @@ class Orbit:
         self.chat.tag_configure('helper', foreground=MUTED)
         self.chat.tag_configure('thinking_indicator', foreground=ACCENT,
                                 font=(FONT, 10, 'italic'))
-        self.turns = getattr(self, 'turns', [])
         if not self.turns:
             self.turns.append(('Orbit', 'Hi. What are we working on today?'))
         for speaker, msg in self.turns:
@@ -226,6 +344,11 @@ class Orbit:
             return
         self.prompt.delete('1.0', 'end')
         self.turns.append(('You', msg))
+        try:
+            self.store.append(self.conversation_id, 'You', msg)
+            self.refresh_chat_list()
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showwarning('Chat history', 'Could not save your message: ' + str(exc))
         self.insert_turn('You', msg)
         self.busy = True
         self.busy_since = time.monotonic()
@@ -317,6 +440,10 @@ class Orbit:
         else:
             answer = self.active_answer + ('\n' if self.active_answer else '') + (error or 'No response received.')
         self.turns.append(('Orbit', answer))
+        try:
+            self.store.append(self.conversation_id, 'Orbit', answer)
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showwarning('Chat history', 'Could not save Orbit’s reply: ' + str(exc))
         if self.view == 'chat':
             self.clear_thinking_indicator()
             self.chat.configure(state='normal')
@@ -331,6 +458,7 @@ class Orbit:
             self.prompt.focus_set()
         self.busy = False
         self.pending_message = None
+        self.refresh_chat_list()
 
     def show_settings(self):
         self.view = 'settings'
@@ -347,6 +475,12 @@ class Orbit:
         self.entry(page, self.model).pack(fill='x')
         label(page, 'Example: qwen3:4b   ·   Model must already be installed in Ollama.',
               color=FAINT, size=9).pack(anchor='w', pady=(7, 25))
+        tk.Frame(page, height=1, bg=BORDER).pack(fill='x', pady=(0, 24))
+        label(page, 'Conversation storage', size=13, weight='bold').pack(anchor='w')
+        label(page, f'Saved locally on this PC  ·  {readable_size(self.store.size_bytes())}',
+              color=MUTED, size=10).pack(anchor='w', pady=(12, 5))
+        label(page, f'{len(self.store.list())} conversations  ·  ~/.orbit_desktop/conversations.db',
+              color=FAINT, size=9).pack(anchor='w', pady=(0, 23))
         tk.Frame(page, height=1, bg=BORDER).pack(fill='x', pady=(0, 24))
         label(page, 'Updates', size=13, weight='bold').pack(anchor='w')
         label(page, 'Update source', color=MUTED).pack(anchor='w', pady=(14, 6))
