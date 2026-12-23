@@ -1,5 +1,6 @@
 """Orbit desktop assistant — minimal local-first UI. Python 3.9+ (stdlib only)."""
 import hashlib
+import webbrowser
 import json
 import os
 import shutil
@@ -17,7 +18,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, simpledialog, filedialog, ttk
 
-APP_VERSION = '1.7.0'
+APP_VERSION = '1.7.1'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
@@ -52,6 +53,7 @@ def save_settings(settings):
 
 def smart_title(message):
     """Generate a compact, readable title locally without extra AI requests."""
+    message = re.sub(r'\n*\[Attached document: [^\]\n]+\]\n.*?\n\[End of attachment\]', '', message, flags=re.S)
     text = re.sub(r'\s+', ' ', message).strip()
     text = re.sub(r'^(?:hey|hi|hello)[,! ]*', '', text, flags=re.I)
     text = re.sub(r'^(?:(?:can|could|would) you |please |help me (?:with |to )?|i (?:want|need) (?:to |help with )?|how (?:do|can) i |what is |explain |tell me (?:about )?)', '', text, flags=re.I)
@@ -1169,6 +1171,51 @@ class Orbit:
 
 # v1.7.0: genuinely rebuilt conversation surface, rather than styling Text tags.
 # Uses only standard Tkinter so the same Windows launcher continues to work.
+class RoundSend(tk.Canvas):
+    """A genuine circular send control instead of the square native Tk button."""
+    def __init__(self, parent, command=None):
+        super().__init__(parent, width=39, height=39, bg=INPUT, bd=0,
+                         highlightthickness=0, cursor='hand2')
+        self.action = command
+        self.symbol = '↑'
+        self.enabled = True
+        self.bind('<Button-1>', self._click)
+        self.bind('<Enter>', lambda e: self._draw(hover=True))
+        self.bind('<Leave>', lambda e: self._draw())
+        self._draw()
+
+    def _click(self, event=None):
+        if self.enabled and self.action:
+            self.action()
+
+    def configure(self, cnf=None, **kw):
+        # Base class uses the Button-compatible text / command / state API.
+        if cnf:
+            kw.update(cnf)
+        if 'text' in kw:
+            self.symbol = kw.pop('text')
+        if 'command' in kw:
+            self.action = kw.pop('command')
+        if 'state' in kw:
+            self.enabled = kw.pop('state') != 'disabled'
+        if kw:
+            super().configure(**kw)
+        self._draw()
+
+    config = configure
+
+    def _draw(self, hover=False):
+        if not hasattr(self, 'symbol'):
+            return
+        self.delete('all')
+        color = '#ffffff' if hover else '#ededed'
+        if not self.enabled:
+            color = '#555555'
+        self.create_oval(1, 1, 38, 38, fill=color, outline='')
+        self.create_text(19.5, 19, text=self.symbol, fill='#181818',
+                         font=(FONT, 16, 'bold'))
+
+
 class OrbitModern(Orbit):
     def build_shell(self):
         self.root.geometry('1250x830')
@@ -1323,13 +1370,10 @@ class OrbitModern(Orbit):
                  bg=INPUT, fg=MUTED, activebackground=INPUT, activeforeground=TEXT,
                  relief='flat', bd=0, padx=8, pady=1, font=(FONT, 18), cursor='hand2')
         self.attach_btn.pack(side='left')
-        tk.Label(controls, text='Add files', bg=INPUT, fg=FAINT,
+        tk.Label(controls, text='Attach', bg=INPUT, fg=FAINT,
                  font=(FONT, 9)).pack(side='left')
-        self.send_btn = tk.Button(controls, text='↑', command=self.send,
-                    bg='#f2f2f2', fg='#1b1b1b', activebackground='#d7d7d7',
-                    activeforeground='#111111', relief='flat', bd=0,
-                    padx=12, pady=1, font=(FONT, 14, 'bold'), cursor='hand2')
-        self.send_btn.pack(side='right', padx=(5, 3))
+        self.send_btn = RoundSend(controls, command=self.send)
+        self.send_btn.pack(side='right', padx=(5, 4), pady=(0, 1))
         if self.busy:
             self.send_btn.configure(text='■', command=self.stop_generation)
         self.attach_bar = tk.Frame(self.main, bg=BG)
@@ -1479,6 +1523,235 @@ class OrbitModern(Orbit):
         self.insert_turn('You', msg, index=len(self.turns)-1)
         self.start_generation(msg)
 
+    @staticmethod
+    def visible_message(message):
+        """Legacy and new attachments remain available to the model, but not visibly dumped."""
+        pattern = r'\n*\[Attached document: ([^\]\n]+)\]\n(.*?)\n\[End of attachment\]'
+        attachments = [m.group(1) for m in re.finditer(pattern, message, flags=re.S)]
+        visible = re.sub(pattern, '', message, flags=re.S).strip()
+        if attachments and visible == 'Please summarize the attached documents.':
+            visible = ''
+        return visible, attachments
+
+    def render_attachments(self):
+        """Render pending attachments as tidy document cards rather than filename text."""
+        if not hasattr(self, 'attach_bar') or not self.attach_bar.winfo_exists():
+            return
+        for child in self.attach_bar.winfo_children():
+            child.destroy()
+        for i, (name, _) in enumerate(self.attachments):
+            card = tk.Frame(self.attach_bar, bg=PANEL, highlightthickness=1,
+                            highlightbackground='#474747')
+            card.pack(side='left', padx=(0, 9), pady=(2, 7))
+            tk.Label(card, text='▤', bg=PANEL, fg='#c8d8e4',
+                     font=(FONT, 15)).pack(side='left', padx=(10, 7), pady=8)
+            shown = name if len(name) < 27 else name[:24] + '…'
+            tk.Label(card, text=shown, bg=PANEL, fg=TEXT,
+                     font=(FONT, 9)).pack(side='left', pady=8)
+            tk.Button(card, text='×', command=lambda n=i: self.remove_attachment(n),
+                      bg=PANEL, fg=MUTED, relief='flat', bd=0, font=(FONT, 13),
+                      activebackground=PANEL, activeforeground=TEXT,
+                      cursor='hand2').pack(side='left', padx=(10, 8))
+
+    @staticmethod
+    def _insert_inline(widget, raw, prefix=()):
+        """Render bold, italic, inline code and real links without leaking markdown syntax."""
+        inline = re.compile(r'\[([^\]\n]+)\]\((https?://[^\s)]+)\)|\*\*(.+?)\*\*|`([^`\n]+)`|(?<!\*)\*([^*\n]+)\*(?!\*)|(https?://[^\s<>]+)', re.S)
+        cursor = 0
+        for match in inline.finditer(raw):
+            if match.start() > cursor:
+                widget.insert('end', raw[cursor:match.start()], prefix)
+            if match.group(1) is not None or match.group(6) is not None:
+                caption = match.group(1) or match.group(6)
+                url = match.group(2) or match.group(6)
+                tag = 'link_' + str(len(widget.tag_names()) + match.start())
+                widget.insert('end', caption, prefix + (tag,))
+                widget.tag_configure(tag, foreground='#a5cdf2', underline=True)
+                widget.tag_bind(tag, '<Button-1>', lambda e, link=url: webbrowser.open(link))
+                widget.tag_bind(tag, '<Enter>', lambda e: widget.configure(cursor='hand2'))
+                widget.tag_bind(tag, '<Leave>', lambda e: widget.configure(cursor='arrow'))
+            elif match.group(3) is not None:
+                widget.insert('end', match.group(3), prefix + ('bold',))
+            elif match.group(4) is not None:
+                widget.insert('end', match.group(4), prefix + ('inline_code',))
+            elif match.group(5) is not None:
+                widget.insert('end', match.group(5), prefix + ('italic',))
+            cursor = match.end()
+        if cursor < len(raw):
+            widget.insert('end', raw[cursor:], prefix)
+
+    def _render_markdown(self, widget, message):
+        """Readable rich text for normal answers, titles, lists, links and fenced code."""
+        widget.configure(state='normal')
+        widget.delete('1.0', 'end')
+        widget.tag_configure('bold', font=(FONT, 11, 'bold'))
+        widget.tag_configure('italic', font=(FONT, 11, 'italic'))
+        widget.tag_configure('heading1', font=(FONT, 17, 'bold'), spacing1=9, spacing3=5)
+        widget.tag_configure('heading2', font=(FONT, 14, 'bold'), spacing1=8, spacing3=4)
+        widget.tag_configure('heading3', font=(FONT, 12, 'bold'), spacing1=6, spacing3=3)
+        widget.tag_configure('inline_code', font=('Consolas', 10), background='#343434', foreground='#e9d4b4')
+        widget.tag_configure('code', font=('Consolas', 10), background='#303030',
+                             foreground='#d5e4dd', lmargin1=15, lmargin2=15, spacing1=1, spacing3=1)
+        widget.tag_configure('code_header', font=(FONT, 9), background='#303030',
+                             foreground='#a8aaa8', lmargin1=15, lmargin2=15)
+        widget.tag_configure('quote', foreground=MUTED, lmargin1=15, lmargin2=15)
+        widget.tag_configure('bullet', lmargin1=22, lmargin2=38)
+        widget.tag_configure('hr', foreground=FAINT)
+        lines = message.split('\n')
+        in_code = False
+        language = ''
+        for lineindex, line in enumerate(lines):
+            fence = re.match(r'^\s*```\s*([\w+.-]*)\s*$', line)
+            if fence:
+                if not in_code:
+                    in_code = True
+                    language = fence.group(1)
+                    widget.insert('end', ('  ' + language.upper() + '\n') if language else '  CODE\n', 'code_header')
+                else:
+                    in_code = False
+                    language = ''
+                    widget.insert('end', '\n')
+                continue
+            if in_code:
+                widget.insert('end', line + '\n', 'code')
+                continue
+            heading = re.match(r'^\s*(#{1,3})\s+(.+?)\s*#*$', line)
+            bullet = re.match(r'^\s*[-*+]\s+(.+)$', line)
+            numbered = re.match(r'^\s*(\d{1,3})[.)]\s+(.+)$', line)
+            quote = re.match(r'^\s*>\s?(.*)$', line)
+            if heading:
+                widget.insert('end', heading.group(2), 'heading' + str(len(heading.group(1))))
+            elif bullet:
+                widget.insert('end', '  •  ', 'bullet')
+                self._insert_inline(widget, bullet.group(1), ('bullet',))
+            elif numbered:
+                widget.insert('end', '  ' + numbered.group(1) + '.  ', 'bullet')
+                self._insert_inline(widget, numbered.group(2), ('bullet',))
+            elif quote:
+                self._insert_inline(widget, '│  ' + quote.group(1), ('quote',))
+            elif re.fullmatch(r'\s*([-*_]\s*){3,}', line):
+                widget.insert('end', '────────────────────────────────────', 'hr')
+            else:
+                self._insert_inline(widget, line)
+            if lineindex != len(lines)-1:
+                widget.insert('end', '\n')
+        widget.configure(state='disabled')
+        self._size_rich(widget)
+
+    def _size_rich(self, widget):
+        if not widget.winfo_exists():
+            return
+        # `displaylines` accounts for wrapping. It is not the raw number of newline chars.
+        try:
+            widget.update_idletasks()
+            count = widget.count('1.0', 'end-1c', 'displaylines')
+            lines = max(1, (count[0] if count else 1) + 1)
+            widget.configure(height=min(1200, lines))
+        except tk.TclError:
+            pass
+
+    def canvas_resized(self, event):
+        self.scroll_canvas.itemconfigure(self.content_window, width=event.width)
+        width = min(max(300, event.width - 90), 790)
+        for message, is_user in self.message_labels:
+            if not message.winfo_exists():
+                continue
+            if isinstance(message, tk.Text):
+                target = max(300, int(width * (0.91 if not is_user else 0.7)))
+                message.configure(width=max(22, target // 8))
+                self.root.after_idle(lambda w=message: self._size_rich(w))
+            else:
+                message.configure(wraplength=int(width * (0.68 if is_user else 0.94)))
+
+    def add_bubble(self, who, msg, index=None, streaming=False):
+        if self.empty_home is not None and self.empty_home.winfo_exists():
+            self.empty_home.destroy()
+            self.empty_home = None
+        is_user = who == 'You'
+        row = tk.Frame(self.content, bg=BG)
+        row.pack(fill='x', padx=23, pady=(16, 9))
+        container = tk.Frame(row, bg=BG)
+        container.pack(anchor='e' if is_user else 'w',
+                       side='right' if is_user else 'left',
+                       padx=(85, 0) if is_user else (0, 35))
+        if not is_user:
+            tk.Label(container, text='Orbit', bg=BG, fg=TEXT,
+                     font=(FONT, 10, 'bold')).pack(anchor='w', pady=(0, 6))
+        body, files = self.visible_message(msg) if is_user else (msg, [])
+        bg = INPUT if is_user else BG
+        display = None
+        if is_user and body:
+            display = tk.Label(container, text=body, justify='left', anchor='w',
+                               bg=INPUT, fg=TEXT, font=(FONT, 11),
+                               padx=15, pady=12, wraplength=520)
+            display.pack(anchor='e')
+            self.message_labels.append((display, True))
+        elif not is_user:
+            display = tk.Text(container, wrap='word', height=1, width=71,
+                              bg=bg, fg=TEXT, font=(FONT, 11), relief='flat', bd=0,
+                              padx=14 if is_user else 0, pady=10 if is_user else 2,
+                              highlightthickness=0, selectbackground='#40534d',
+                              cursor='arrow', spacing1=1, spacing3=2)
+            display.pack(anchor='e' if is_user else 'w', fill='none')
+            self.message_labels.append((display, is_user))
+            self._render_markdown(display, body)
+            if streaming:
+                self.stream_label = display
+                self.stream_body = container
+        for filename in files:
+            filepill = tk.Frame(container, bg='#353535', highlightbackground='#4c4c4c',
+                                highlightthickness=1)
+            filepill.pack(anchor='e' if is_user else 'w', pady=(5, 2))
+            tk.Label(filepill, text='▤', bg='#353535', fg='#c4d8e6',
+                     font=(FONT, 17)).pack(side='left', padx=(12, 8), pady=10)
+            desc = tk.Frame(filepill, bg='#353535')
+            desc.pack(side='left', padx=(0, 15), pady=8)
+            tk.Label(desc, text=filename[:39] + ('…' if len(filename) > 39 else ''),
+                     bg='#353535', fg=TEXT, font=(FONT, 10, 'bold')).pack(anchor='w')
+            tk.Label(desc, text='Attached document', bg='#353535', fg=FAINT,
+                     font=(FONT, 9)).pack(anchor='w')
+        if index is not None:
+            actionrow = tk.Frame(container, bg=BG)
+            actionrow.pack(anchor='e' if is_user else 'w', pady=(3, 0))
+            actions = [('Edit', lambda j=index: self.edit_message(j))] if is_user else [
+                ('Copy', lambda j=index: self.copy_message(j)),
+                ('Retry', lambda j=index: self.retry_message(j))]
+            for title, action in actions:
+                tk.Button(actionrow, text=title, command=action, bg=BG, fg=FAINT,
+                          activebackground=BG, activeforeground=TEXT, relief='flat',
+                          bd=0, padx=7, pady=2, font=(FONT, 9),
+                          cursor='hand2').pack(side='left')
+        self.maybe_follow()
+        return display
+
+    def insert_turn(self, who, msg, track_stream=False, index=None):
+        return self.add_bubble(who, msg, index=index, streaming=track_stream)
+
+    def start_message(self, msg):
+        """Persist document contents in model context, display only friendly file cards."""
+        if self.busy or self.view != 'chat':
+            return
+        self.prompt.delete('1.0', 'end')
+        if self.attachments:
+            for name, contents in self.attachments:
+                msg += f'\n\n[Attached document: {name}]\n{contents}\n[End of attachment]'
+            self.attachments = []
+            self.render_attachments()
+        if self.conversation_id is None:
+            try:
+                self.conversation_id = self.store.new()
+            except (OSError, sqlite3.Error) as exc:
+                messagebox.showerror('Chat history', str(exc))
+                return
+        self.turns.append(('You', msg))
+        try:
+            self.store.append(self.conversation_id, 'You', msg)
+            self.refresh_chat_list()
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showwarning('Chat history', 'Could not save the message: ' + str(exc))
+        self.insert_turn('You', msg, index=len(self.turns)-1)
+        self.start_generation(msg)
+
     def poll_events(self):
         try:
             while True:
@@ -1489,7 +1762,7 @@ class OrbitModern(Orbit):
                     self.active_answer += value
                     if self.view == 'chat' and self.stream_label is not None and self.stream_label.winfo_exists():
                         self.clear_thinking_indicator()
-                        self.stream_label.configure(text=self.active_answer)
+                        self._render_markdown(self.stream_label, self.active_answer)
                         self.maybe_follow()
                 elif kind == 'error':
                     self.finish(False, value)
@@ -1505,6 +1778,7 @@ class OrbitModern(Orbit):
         elif self.busy and self.view == 'chat':
             self.update_presence('Responding')
         self.root.after(100, self.poll_events)
+
 
 
 if __name__ == '__main__':
