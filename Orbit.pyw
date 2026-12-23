@@ -15,7 +15,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, simpledialog
 
-APP_VERSION = '1.5.5'
+APP_VERSION = '1.5.6'
 DEFAULT_MODEL = 'qwen3:4b'
 DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
 SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
@@ -167,6 +167,9 @@ class Orbit:
         self.request_id = 0
         self.cancel_requested = threading.Event()
         self.view = None
+        self.follow_output = True
+        self.connection_state = 'Ready'
+        self.scroll_job = None
         self.build_shell()
         self.show_chat()
         root.after(100, self.poll_events)
@@ -180,7 +183,8 @@ class Orbit:
         top = tk.Frame(self.sidebar, bg=SIDE)
         top.pack(fill='x', padx=23, pady=(27, 36))
         label(top, 'orbit', size=22, weight='bold').pack(anchor='w')
-        label(top, 'DESKTOP ASSISTANT', size=8, color=FAINT).pack(anchor='w', pady=(3, 0))
+        self.header_status = label(top, '●  Ready', size=9, color=ACCENT)
+        self.header_status.pack(anchor='w', pady=(7, 0))
         # One primary action rather than separate chat-management buttons.
         self.nav_item('  + New chat', self.new_chat)
         label(self.sidebar, 'RECENT', size=9, color=FAINT).pack(anchor='w', padx=23, pady=(27, 8))
@@ -196,6 +200,77 @@ class Orbit:
         label(foot, 'Version ' + APP_VERSION, size=9, color=FAINT).pack(anchor='w', pady=(7,0))
         self.main = tk.Frame(self.root, bg=BG)
         self.main.pack(side='left', fill='both', expand=True)
+        self.root.bind('<Control-n>', self.shortcut_new_chat)
+        self.root.bind('<Control-k>', self.shortcut_search)
+        self.root.bind('<Control-l>', self.shortcut_focus_input)
+        self.root.bind('<Escape>', self.dismiss_popup)
+
+    def shortcut_new_chat(self, event=None):
+        self.new_chat()
+        return 'break'
+
+    def shortcut_focus_input(self, event=None):
+        if self.view != 'chat':
+            self.show_chat()
+        self.prompt.focus_set()
+        return 'break'
+
+    def shortcut_search(self, event=None):
+        query = simpledialog.askstring('Find conversation', 'Search chat titles:', parent=self.root)
+        if query:
+            matches = [(cid, title) for cid, title in self.store.list()
+                       if query.casefold() in title.casefold()]
+            if matches:
+                self.open_chat(matches[0][0])
+                if len(matches) > 1 and self.view == 'chat':
+                    self.status.configure(text=f'{len(matches)} matching titles · opened the most recent')
+            else:
+                messagebox.showinfo('Search', 'No matching chat titles.')
+        return 'break'
+
+    def dismiss_popup(self, event=None):
+        # The OS automatically dismisses native menus; do not intercept other Escape actions.
+        return None
+
+    def update_presence(self, state):
+        self.connection_state = state
+        symbol = '◌' if state == 'Thinking' else ('●' if state in ('Ready', 'Responding') else '○')
+        color = ACCENT if state in ('Ready', 'Responding') else (MUTED if state == 'Thinking' else DANGER)
+        self.header_status.configure(text=f'{symbol}  {state}', fg=color)
+
+    def on_chat_scroll(self, first, last):
+        self.scrollbar.set(first, last)
+        try:
+            at_end = float(last) >= 0.995
+            if not at_end and self.chat.winfo_exists():
+                self.follow_output = False
+            if self.jump_btn.winfo_exists():
+                if at_end:
+                    self.jump_btn.place_forget()
+                elif not self.follow_output:
+                    self.jump_btn.place(relx=1, rely=1, x=-22, y=-16, anchor='se')
+        except (ValueError, tk.TclError, AttributeError):
+            pass
+
+    def scroll_chat(self, *args):
+        self.chat.yview(*args)
+        self.follow_output = self.chat.yview()[1] >= 0.995
+
+    def on_wheel(self, event):
+        self.root.after_idle(self.check_scroll_position)
+
+    def check_scroll_position(self):
+        if self.view == 'chat' and self.chat.winfo_exists():
+            self.follow_output = self.chat.yview()[1] >= 0.995
+
+    def jump_to_latest(self):
+        self.follow_output = True
+        self.chat.see('end')
+        self.jump_btn.place_forget()
+
+    def maybe_follow(self):
+        if self.follow_output:
+            self.chat.see('end')
 
     def nav_item(self, name, action):
         frame = tk.Frame(self.sidebar, bg=SIDE)
@@ -315,13 +390,15 @@ class Orbit:
         tk.Frame(wrap, height=1, bg=BORDER).pack(fill='x', pady=(0, 12))
         body = tk.Frame(wrap, bg=BG)
         body.pack(fill='both', expand=True)
+        self.follow_output = True
         self.chat = tk.Text(body, bg=BG, fg=TEXT, relief='flat', bd=0, wrap='word',
                             padx=4, pady=12, font=(FONT, 11), selectbackground='#40534d',
                             insertbackground=TEXT, cursor='arrow', spacing3=6,
                             highlightthickness=0)
-        sb = tk.Scrollbar(body, command=self.chat.yview, bg=PANEL, troughcolor=BG,
+        sb = tk.Scrollbar(body, command=self.scroll_chat, bg=PANEL, troughcolor=BG,
                           activebackground=INPUT, relief='flat', bd=0)
-        self.chat.configure(yscrollcommand=sb.set)
+        self.scrollbar = sb
+        self.chat.configure(yscrollcommand=self.on_chat_scroll)
         sb.pack(side='right', fill='y')
         self.chat.pack(side='left', fill='both', expand=True)
         self.chat.tag_configure('speaker', foreground=ACCENT,
@@ -338,6 +415,9 @@ class Orbit:
         self.chat.tag_configure('action_hover', foreground=ACCENT, font=(FONT, 9, 'underline'))
         self.chat.bind('<Motion>', self.hover_actions)
         self.chat.bind('<Leave>', lambda e: self.chat.configure(cursor='arrow'))
+        self.chat.bind('<MouseWheel>', self.on_wheel, add='+')
+        self.chat.bind('<Button-4>', self.on_wheel, add='+')
+        self.chat.bind('<Button-5>', self.on_wheel, add='+')
         # A new chat starts with an empty conversation view, like a fresh chat.
         # No database row is created until the user actually sends a message.
         for i, (speaker, msg) in enumerate(self.turns):
@@ -347,6 +427,10 @@ class Orbit:
             if not self.active_answer:
                 self.show_thinking_indicator()
         self.chat.configure(state='disabled')
+        self.jump_btn = tk.Button(body, text='↓ Latest', command=self.jump_to_latest,
+                                  bg=INPUT, fg=TEXT, activebackground=BORDER,
+                                  activeforeground=TEXT, bd=0, padx=12, pady=7,
+                                  font=(FONT, 9), cursor='hand2')
 
         composer = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER,
                             highlightthickness=1)
@@ -377,13 +461,81 @@ class Orbit:
     def insert_turn(self, who, msg, track_stream=False, index=None):
         self.chat.configure(state='normal')
         self.chat.insert('end', who + '\n', 'user_speaker' if who == 'You' else 'speaker')
-        self.chat.insert('end', msg, 'message')
+        if who == 'Orbit' and not track_stream and '```' in msg:
+            self.insert_rich_message(msg)
+        else:
+            self.chat.insert('end', msg, 'message')
         if not track_stream:
             if index is not None:
                 self.insert_actions(who, index)
             self.chat.insert('end', '\n\n')
-        self.chat.see('end')
+        self.maybe_follow()
         self.chat.configure(state='disabled')
+
+    def insert_rich_message(self, msg):
+        """Format fenced code without interpreting or executing the model's text."""
+        pieces = re.split(r'```([^\n`]*)\n(.*?)```', msg, flags=re.S)
+        if len(pieces) == 1:
+            self.chat.insert('end', msg, 'message')
+            return
+        self.chat.insert('end', pieces[0], 'message')
+        for i in range(1, len(pieces), 3):
+            if i + 1 >= len(pieces):
+                break
+            lang, code = pieces[i].strip(), pieces[i + 1].rstrip('\n')
+            self.chat.insert('end', '\n')
+            outer = tk.Frame(self.chat, bg=INPUT, highlightbackground=BORDER,
+                             highlightthickness=1)
+            head = tk.Frame(outer, bg=INPUT)
+            head.pack(fill='x', padx=11, pady=(7, 2))
+            label(head, lang or 'Code', size=9, color=MUTED).pack(side='left')
+            copy = tk.Button(head, text='Copy', relief='flat', bd=0, bg=INPUT, fg=MUTED,
+                             activebackground=BORDER, activeforeground=TEXT,
+                             cursor='hand2', font=(FONT, 9),
+                             command=lambda value=code: self.copy_code(value))
+            copy.pack(side='right')
+            content = tk.Frame(outer, bg=INPUT)
+            content.pack(fill='x', padx=10, pady=(0, 9))
+            lines = code.splitlines() or ['']
+            height = min(max(len(lines), 2), 12)
+            box = tk.Text(content, height=height, wrap='none', font=('Consolas', 10),
+                          bg=INPUT, fg=TEXT, relief='flat', bd=0,
+                          highlightthickness=0, padx=5, pady=4,
+                          selectbackground='#40534d', cursor='xterm')
+            hbar = tk.Scrollbar(content, orient='horizontal', command=box.xview)
+            box.configure(xscrollcommand=hbar.set)
+            box.insert('1.0', code)
+            self.highlight_code(box, lang)
+            box.configure(state='disabled')
+            box.pack(fill='x')
+            hbar.pack(fill='x')
+            self.chat.window_create('end', window=outer, padx=4, pady=6, stretch=0)
+            self.chat.insert('end', '\n')
+            if i + 2 < len(pieces):
+                self.chat.insert('end', pieces[i + 2], 'message')
+
+    def highlight_code(self, widget, language):
+        """Small, conservative highlighting for Python snippets."""
+        if language.lower() not in ('py', 'python'):
+            return
+        import keyword
+        code = widget.get('1.0', 'end-1c')
+        widget.tag_configure('keyword', foreground='#a8c6bd')
+        widget.tag_configure('comment', foreground='#85918d')
+        widget.tag_configure('string', foreground='#dac7a2')
+        for match in re.finditer(r'\b[A-Za-z_]\w*\b', code):
+            if match.group() in keyword.kwlist:
+                widget.tag_add('keyword', f'1.0+{match.start()}c', f'1.0+{match.end()}c')
+        for match in re.finditer(r'#[^\n]*', code):
+            widget.tag_add('comment', f'1.0+{match.start()}c', f'1.0+{match.end()}c')
+        for match in re.finditer(r'(?s)(?:\"\"\".*?\"\"\"|\'\'\'.*?\'\'\'|\"(?:\\.|[^\"\n])*\"|\'(?:\\.|[^\'\n])*\')', code):
+            widget.tag_add('string', f'1.0+{match.start()}c', f'1.0+{match.end()}c')
+
+    def copy_code(self, value):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        if self.view == 'chat':
+            self.status.configure(text='Code copied')
 
     def insert_actions(self, who, index):
         # Light inline controls beneath messages instead of a row of big buttons.
@@ -468,7 +620,7 @@ class Orbit:
         self.chat.configure(state='normal')
         self.chat.insert('end', 'Thinking ·', 'thinking_indicator')
         self.thinking_visible = True
-        self.chat.see('end')
+        self.maybe_follow()
         self.chat.configure(state='disabled')
 
     def clear_thinking_indicator(self):
@@ -516,6 +668,7 @@ class Orbit:
 
     def start_generation(self, msg, append_user=True):
         self.busy = True
+        self.update_presence('Thinking')
         self.busy_since = time.monotonic()
         self.active_answer = ''
         self.pending_message = msg
@@ -590,7 +743,7 @@ class Orbit:
                         self.clear_thinking_indicator()
                         self.chat.configure(state='normal')
                         self.chat.insert('end', value, 'message')
-                        self.chat.see('end')
+                        self.maybe_follow()
                         self.chat.configure(state='disabled')
                 elif kind == 'error':
                     self.finish(False, value)
@@ -606,10 +759,11 @@ class Orbit:
             if ranges:
                 self.chat.delete(ranges[0], ranges[-1])
                 self.chat.insert('end', f'Thinking {dots}  {elapsed}s', 'thinking_indicator')
-                self.chat.see('end')
+                self.maybe_follow()
             self.chat.configure(state='disabled')
         elif self.busy and self.view == 'chat':
             self.status.configure(text='Responding', fg=MUTED)
+            self.update_presence('Responding')
         self.root.after(100, self.poll_events)
 
     def finish(self, success, error='', stopped=False):
@@ -626,6 +780,7 @@ class Orbit:
             messagebox.showwarning('Chat history', 'Could not save Orbit’s reply: ' + str(exc))
         # Reconstruct from saved turns so every completed message has subtle actions.
         self.busy = False
+        self.update_presence('Offline' if (not success and not stopped) else 'Ready')
         self.chat_history = self.model_history()
         self.pending_message = None
         if self.view == 'chat':
