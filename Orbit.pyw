@@ -1,261 +1,423 @@
-"""Orbit — private, general-purpose desktop AI assistant with verified updates.
-Python 3.9+; no third-party packages.
-"""
-import json
-import re
-from pathlib import Path
-import tkinter as tk
-from tkinter import messagebox, ttk
-import os
+"""Orbit desktop assistant — minimal local-first UI. Python 3.9+ (stdlib only)."""
 import hashlib
-import threading
+import json
+import os
 import queue
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox
 
-APP_VERSION = '1.4.0'
-SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
+APP_VERSION = '1.5.0'
 DEFAULT_MODEL = 'qwen3:4b'
+DEFAULT_MANIFEST = 'https://raw.githubusercontent.com/nainoadean808-creator/orbit-desktop/main/update.json'
+SETTINGS_FILE = Path.home() / '.orbit_desktop_settings.json'
+
+# Calm, practical interface. No gradients, exaggerated glow, or decorative effects.
+BG = '#111315'
+SIDE = '#17191b'
+PANEL = '#1b1e20'
+INPUT = '#24282b'
+BORDER = '#34383a'
+TEXT = '#ecedeb'
+MUTED = '#9ca3a3'
+FAINT = '#747c7c'
+ACCENT = '#a8c6bd'
+DANGER = '#e2a7a3'
+FONT = 'Segoe UI'
+
 
 def read_settings():
     try:
-        settings = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))
-        return settings if isinstance(settings, dict) else {}
+        data = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
-def save_settings(data):
-    SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding='utf-8')
+
+def save_settings(settings):
+    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+
+
+def label(parent, text='', size=10, color=TEXT, weight='normal', **kw):
+    return tk.Label(parent, text=text, bg=parent.cget('bg'), fg=color,
+                    font=(FONT, size, weight), **kw)
 
 
 class Orbit:
     def __init__(self, root):
         self.root = root
-        root.title('Orbit — Desktop Assistant')
-        root.geometry('980x720')
-        root.minsize(770, 560)
+        root.title('Orbit')
+        root.geometry('1040x725')
+        root.minsize(760, 550)
+        root.configure(bg=BG)
         self.settings = read_settings()
+        self.model = tk.StringVar(value=self.settings.get('model', DEFAULT_MODEL))
+        self.manifest = tk.StringVar(value=self.settings.get('update_manifest') or DEFAULT_MANIFEST)
+        self.auto_updates = tk.BooleanVar(value=self.settings.get('auto_check_updates', True))
+        self.updates_status = tk.StringVar(value='Ready to check for updates')
         self.chat_history = []
         self.events = queue.Queue()
         self.busy = False
+        self.busy_since = 0
         self.active_answer = ''
         self.pending_message = None
-        self.busy_started = 0
-        self.root.after(80, self.poll_events)
-        self.model = tk.StringVar(value=self.settings.get('model', DEFAULT_MODEL))
-        self.manifest = tk.StringVar(value=self.settings.get('update_manifest', ''))
-        self.auto_updates = tk.BooleanVar(value=self.settings.get('auto_check_updates', True))
-
-        style = ttk.Style()
-        try: style.theme_use('clam')
-        except tk.TclError: pass
-        style.configure('Title.TLabel', font=('Segoe UI', 23, 'bold'))
-        style.configure('Subtitle.TLabel', font=('Segoe UI', 10))
-        style.configure('TButton', padding=8)
-
-        header = ttk.Frame(root, padding=(22, 17, 22, 8)); header.pack(fill='x')
-        ttk.Label(header, text='◉  Orbit', style='Title.TLabel').pack(side='left')
-        ttk.Label(header, text='YOUR DESKTOP ASSISTANT  •  v' + APP_VERSION, style='Subtitle.TLabel').pack(side='right')
-        tabs = ttk.Notebook(root); tabs.pack(fill='both', expand=True, padx=20, pady=(0, 20))
-        self.tab_ai = ttk.Frame(tabs, padding=18)
-        self.tab_settings = ttk.Frame(tabs, padding=18)
-        tabs.add(self.tab_ai, text='  Assistant  ')
-        tabs.add(self.tab_settings, text='  Settings & Updates  ')
-        self.setup_ai()
-        self.setup_settings()
+        self.view = None
+        self.build_shell()
+        self.show_chat()
+        root.after(100, self.poll_events)
         if self.manifest.get().startswith('https://') and self.auto_updates.get():
-            root.after(2500, lambda: self.check_update(silent=True))
-        self.say('Orbit', 'Hello! I’m Orbit, your local desktop assistant. Ask me questions, brainstorm ideas, work through code, or plan a project. I’m ready when you are.')
+            root.after(1600, lambda: self.check_update(silent=True))
 
-    def setup_ai(self):
-        # Reserve space for the input before the expanding chat transcript.
-        # This keeps typing controls visible on smaller screens / high DPI.
-        bar = ttk.Frame(self.tab_ai)
-        bar.pack(side='bottom', fill='x', pady=(8, 0))
-        self.prompt = ttk.Entry(bar, font=('Segoe UI', 11))
-        self.prompt.pack(side='left', fill='x', expand=True)
-        self.prompt.bind('<Return>', lambda _: self.send())
-        self.send_btn = ttk.Button(bar, text='Send', command=self.send)
-        self.send_btn.pack(side='left', padx=(10, 0))
-        self.ai_status = tk.StringVar(value='Ready')
-        ttk.Label(self.tab_ai, textvariable=self.ai_status, foreground='#196d93').pack(side='bottom', anchor='w', pady=(5, 0))
-        ttk.Label(self.tab_ai, text='Ask Orbit', font=('Segoe UI', 17, 'bold')).pack(
-            side='top', anchor='w')
-        ttk.Label(self.tab_ai,
-                  text='Private AI chat runs on your PC with Ollama. No subscription or account key needed.',
-                  wraplength=780).pack(side='top', anchor='w', pady=(3, 8))
-        self.chat = tk.Text(self.tab_ai, state='disabled', wrap='word',
-                            font=('Segoe UI', 11), padx=13, pady=12, height=8)
-        self.chat.pack(side='top', fill='both', expand=True)
+    def build_shell(self):
+        self.sidebar = tk.Frame(self.root, bg=SIDE, width=212)
+        self.sidebar.pack(side='left', fill='y')
+        self.sidebar.pack_propagate(False)
+        top = tk.Frame(self.sidebar, bg=SIDE)
+        top.pack(fill='x', padx=23, pady=(27, 36))
+        label(top, 'orbit', size=22, weight='bold').pack(anchor='w')
+        label(top, 'DESKTOP ASSISTANT', size=8, color=FAINT).pack(anchor='w', pady=(3, 0))
+        self.nav_chat = self.nav_item('  Chat', self.show_chat)
+        self.nav_settings = self.nav_item('  Settings', self.show_settings)
+        tk.Frame(self.sidebar, bg=SIDE).pack(fill='both', expand=True)
+        foot = tk.Frame(self.sidebar, bg=SIDE)
+        foot.pack(fill='x', padx=22, pady=24)
+        self.side_status = label(foot, '●  Local assistant', size=9, color=ACCENT)
+        self.side_status.pack(anchor='w')
+        label(foot, 'Version ' + APP_VERSION, size=9, color=FAINT).pack(anchor='w', pady=(7,0))
+        self.main = tk.Frame(self.root, bg=BG)
+        self.main.pack(side='left', fill='both', expand=True)
 
-    def preset(self, msg):
-        self.prompt.delete(0,'end'); self.prompt.insert(0,msg); self.send()
+    def nav_item(self, name, action):
+        frame = tk.Frame(self.sidebar, bg=SIDE)
+        frame.pack(fill='x', padx=11, pady=3)
+        btn = tk.Button(frame, text=name, anchor='w', command=action, relief='flat', bd=0,
+                        padx=16, pady=12, bg=SIDE, fg=MUTED, activebackground=INPUT,
+                        activeforeground=TEXT, font=(FONT, 11), cursor='hand2')
+        btn.pack(fill='x')
+        return btn
 
-    def say(self, who, msg):
+    def select_nav(self, is_chat):
+        self.nav_chat.configure(bg=INPUT if is_chat else SIDE,
+                                fg=TEXT if is_chat else MUTED)
+        self.nav_settings.configure(bg=SIDE if is_chat else INPUT,
+                                    fg=MUTED if is_chat else TEXT)
+
+    def clear_main(self):
+        for child in self.main.winfo_children():
+            child.destroy()
+
+    def show_chat(self):
+        # Chat widgets are recreated on navigation; messages are kept as structured turns.
+        self.view = 'chat'
+        self.select_nav(True)
+        self.clear_main()
+        wrap = tk.Frame(self.main, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=42, pady=(28, 24))
+        header = tk.Frame(wrap, bg=BG)
+        header.pack(fill='x', pady=(0, 20))
+        label(header, 'Chat', size=19, weight='bold').pack(anchor='w')
+        label(header, 'Ask a question, work through an idea, or get something done.',
+              size=10, color=MUTED).pack(anchor='w', pady=(6, 0))
+        tk.Frame(wrap, height=1, bg=BORDER).pack(fill='x', pady=(0, 12))
+        body = tk.Frame(wrap, bg=BG)
+        body.pack(fill='both', expand=True)
+        self.chat = tk.Text(body, bg=BG, fg=TEXT, relief='flat', bd=0, wrap='word',
+                            padx=4, pady=12, font=(FONT, 11), selectbackground='#40534d',
+                            insertbackground=TEXT, cursor='arrow', spacing3=6,
+                            highlightthickness=0)
+        sb = tk.Scrollbar(body, command=self.chat.yview, bg=PANEL, troughcolor=BG,
+                          activebackground=INPUT, relief='flat', bd=0)
+        self.chat.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.chat.pack(side='left', fill='both', expand=True)
+        self.chat.tag_configure('speaker', foreground=ACCENT,
+                                font=(FONT, 10, 'bold'), spacing1=14)
+        self.chat.tag_configure('user_speaker', foreground=TEXT,
+                                font=(FONT, 10, 'bold'), spacing1=14)
+        self.chat.tag_configure('message', foreground=TEXT, lmargin1=0, lmargin2=0,
+                                spacing3=8)
+        self.chat.tag_configure('error', foreground=DANGER)
+        self.chat.tag_configure('helper', foreground=MUTED)
+        self.turns = getattr(self, 'turns', [])
+        if not self.turns:
+            self.turns.append(('Orbit', 'Hi. What are we working on today?'))
+        for speaker, msg in self.turns:
+            self.insert_turn(speaker, msg)
+        if self.busy:
+            self.insert_turn('Orbit', self.active_answer, track_stream=True)
+        self.chat.configure(state='disabled')
+
+        composer = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER,
+                            highlightthickness=1)
+        composer.pack(side='bottom', fill='x', pady=(14, 0))
+        self.prompt = tk.Text(composer, height=3, bg=PANEL, fg=TEXT, insertbackground=TEXT,
+                              relief='flat', bd=0, padx=16, pady=12,
+                              font=(FONT, 11), wrap='word', undo=True,
+                              highlightthickness=0)
+        self.prompt.pack(side='left', fill='both', expand=True)
+        self.prompt.bind('<Return>', self.enter_key)
+        self.prompt.bind('<Control-Return>', lambda _: self.send())
+        self.send_btn = tk.Button(composer, text='Send  ↗', command=self.send,
+                                  bg=ACCENT, fg='#19231f', activebackground='#c3d7cf',
+                                  activeforeground='#19231f', relief='flat', bd=0,
+                                  padx=20, pady=9, font=(FONT, 10, 'bold'),
+                                  cursor='hand2')
+        self.send_btn.pack(side='right', padx=12, pady=12)
+        self.send_btn.configure(state='disabled' if self.busy else 'normal')
+        bottom = tk.Frame(wrap, bg=BG)
+        bottom.pack(side='bottom', fill='x', pady=(10, 0))
+        self.status = label(bottom, 'Ready', size=9, color=MUTED)
+        self.status.pack(side='left')
+        label(bottom, 'Enter to send  ·  Shift+Enter for new line',
+              size=9, color=FAINT).pack(side='right')
+        self.prompt.focus_set()
+
+    def insert_turn(self, who, msg, track_stream=False):
         self.chat.configure(state='normal')
-        self.chat.insert('end', f'{who}: {msg}\n\n')
-        self.chat.see('end'); self.chat.configure(state='disabled')
+        self.chat.insert('end', who + '\n', 'user_speaker' if who == 'You' else 'speaker')
+        self.chat.insert('end', msg, 'message')
+        if not track_stream:
+            self.chat.insert('end', '\n\n')
+        self.chat.see('end')
+        self.chat.configure(state='disabled')
+
+    def enter_key(self, event):
+        if event.state & 0x1:  # Shift+Enter is a newline.
+            return None
+        self.send()
+        return 'break'
+
+    def send(self):
+        if self.busy or self.view != 'chat':
+            return
+        msg = self.prompt.get('1.0', 'end-1c').strip()
+        if not msg:
+            return
+        self.prompt.delete('1.0', 'end')
+        self.turns.append(('You', msg))
+        self.insert_turn('You', msg)
+        self.busy = True
+        self.busy_since = time.monotonic()
+        self.active_answer = ''
+        self.pending_message = msg
+        self.send_btn.configure(state='disabled')
+        self.insert_turn('Orbit', '', track_stream=True)
+        model = self.model.get().strip() or DEFAULT_MODEL
+        history = self.chat_history[-16:] + [{'role': 'user', 'content': msg}]
+
+        def worker():
+            try:
+                payload = {
+                    'model': model, 'stream': True,
+                    'messages': [
+                        {'role': 'system', 'content': (
+                            'You are Orbit, a practical, friendly local desktop AI assistant. '
+                            'Answer clearly and naturally. Help with writing, coding, planning, '
+                            'and troubleshooting. You do not control apps or browse unless '
+                            'those capabilities are really implemented. Be candid about limits.')}
+                    ] + history,
+                }
+                req = urllib.request.Request('http://127.0.0.1:11434/api/chat',
+                        data=json.dumps(payload).encode('utf-8'),
+                        headers={'Content-Type': 'application/json'}, method='POST')
+                with urllib.request.urlopen(req, timeout=180) as response:
+                    for line in response:
+                        if not line.strip():
+                            continue
+                        item = json.loads(line)
+                        if item.get('error'):
+                            raise RuntimeError(item['error'])
+                        content = item.get('message', {}).get('content', '')
+                        if content:
+                            self.events.put(('chunk', content))
+                        if item.get('done'):
+                            break
+                self.events.put(('done', None))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode('utf-8', 'replace')[:300]
+                self.events.put(('error', f'Ollama HTTP {exc.code}: {detail}. Check your model with: ollama list'))
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                self.events.put(('error', 'Could not connect to local AI. Open Ollama and check: ollama list'))
+            except Exception as exc:
+                self.events.put(('error', f'{type(exc).__name__}: {exc}'))
+        threading.Thread(target=worker, daemon=True).start()
 
     def poll_events(self):
         try:
             while True:
-                event, value = self.events.get_nowait()
-                if event == 'chunk':
+                kind, value = self.events.get_nowait()
+                if kind == 'chunk':
                     self.active_answer += value
-                    self.chat.configure(state='normal')
-                    self.chat.insert('end', value)
-                    self.chat.see('end')
-                    self.chat.configure(state='disabled')
-                elif event == 'error':
-                    if self.active_answer:
-                        self.say('Orbit', 'Response stopped: ' + value)
-                    else:
+                    if self.view == 'chat':
                         self.chat.configure(state='normal')
-                        self.chat.insert('end', 'ERROR: ' + value + '\n\n')
+                        self.chat.insert('end', value, 'message')
+                        self.chat.see('end')
                         self.chat.configure(state='disabled')
-                    self.end_request(False)
-                elif event == 'done':
-                    self.end_request(True)
+                elif kind == 'error':
+                    self.finish(False, value)
+                elif kind == 'done':
+                    self.finish(True)
         except queue.Empty:
             pass
-        if self.busy:
-            dots = '.' * (1 + int((time.monotonic()-self.busy_started)*2)%3)
-            elapsed = int(time.monotonic()-self.busy_started)
-            self.ai_status.set(f'Orbit is thinking{dots}  ({elapsed}s)')
+        if self.busy and self.view == 'chat':
+            elapsed = int(time.monotonic() - self.busy_since)
+            dots = '·' * (1 + int(time.monotonic() * 2) % 3)
+            self.status.configure(text=f'Thinking {dots}   {elapsed}s', fg=ACCENT)
         self.root.after(100, self.poll_events)
 
-    def end_request(self, success):
+    def finish(self, success, error=''):
         if success and self.active_answer.strip():
-            self.chat_history.extend([{'role':'user','content':self.pending_message},
-                                      {'role':'assistant','content':self.active_answer}])
+            answer = self.active_answer
+            self.chat_history.extend([
+                {'role': 'user', 'content': self.pending_message},
+                {'role': 'assistant', 'content': answer},
+            ])
             self.chat_history = self.chat_history[-20:]
-        self.chat.configure(state='normal')
-        self.chat.insert('end', '\n\n')
-        self.chat.see('end')
-        self.chat.configure(state='disabled')
+        else:
+            answer = self.active_answer + ('\n' if self.active_answer else '') + (error or 'No response received.')
+        self.turns.append(('Orbit', answer))
+        if self.view == 'chat':
+            self.chat.configure(state='normal')
+            if error or not self.active_answer:
+                self.chat.insert('end', error or 'No response received.', 'error')
+            self.chat.insert('end', '\n\n')
+            self.chat.see('end')
+            self.chat.configure(state='disabled')
+            self.send_btn.configure(state='normal')
+            self.status.configure(text='Ready' if success else 'Connection issue — see above',
+                                  fg=MUTED if success else DANGER)
+            self.prompt.focus_set()
         self.busy = False
         self.pending_message = None
-        self.send_btn.configure(state='normal')
-        self.ai_status.set('Ready' if success else 'Could not connect — see error above')
-        self.prompt.focus_set()
 
-    def send(self):
-        if self.busy:
-            return
-        msg = self.prompt.get().strip()
-        if not msg:
-            return
-        self.prompt.delete(0, 'end')
-        self.say('You', msg)
-        self.busy = True
-        self.busy_started = time.monotonic()
-        self.active_answer = ''
-        self.pending_message = msg
-        self.send_btn.configure(state='disabled')
-        model = self.model.get().strip() or DEFAULT_MODEL
-        history = self.chat_history[-16:] + [{'role':'user', 'content':msg}]
-        self.chat.configure(state='normal')
-        self.chat.insert('end', 'Orbit: ')
-        self.chat.configure(state='disabled')
-        def worker():
-            try:
-                # Streaming gives visible text as it is generated rather than waiting for full completion.
-                payload = {'model':model, 'stream':True,
-                    'messages':[{'role':'system','content':'You are Orbit, a capable, friendly, practical general-purpose desktop assistant. Help with questions, writing, coding, planning, and troubleshooting. You run locally. Do not claim to control applications, browse the web, or access accounts unless these capabilities are actually available. Be candid about limitations.'}] + history}
-                req = urllib.request.Request('http://127.0.0.1:11434/api/chat',
-                    data=json.dumps(payload).encode('utf-8'),
-                    headers={'Content-Type':'application/json'}, method='POST')
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    for line in resp:
-                        if not line.strip():
-                            continue
-                        obj=json.loads(line)
-                        if obj.get('error'):
-                            raise RuntimeError(obj['error'])
-                        part=obj.get('message',{}).get('content','')
-                        if part:
-                            self.events.put(('chunk',part))
-                        if obj.get('done'):
-                            break
-                self.events.put(('done',None))
-            except urllib.error.HTTPError as exc:
-                details=exc.read().decode('utf-8','replace')[:500]
-                self.events.put(('error',f'Ollama returned HTTP {exc.code}: {details}. Check whether model {model!r} is installed with: ollama list'))
-            except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-                self.events.put(('error',f'Cannot reach Ollama at 127.0.0.1:11434 ({exc}). Open Ollama from Start menu, then run: ollama list'))
-            except Exception as exc:
-                self.events.put(('error',f'{type(exc).__name__}: {exc}. Check Command Prompt with: ollama list'))
-        threading.Thread(target=worker,daemon=True).start()
+    def show_settings(self):
+        self.view = 'settings'
+        self.select_nav(False)
+        self.clear_main()
+        page = tk.Frame(self.main, bg=BG)
+        page.pack(fill='both', expand=True, padx=42, pady=30)
+        label(page, 'Settings', size=19, weight='bold').pack(anchor='w')
+        label(page, 'A few essentials. Everything else stays out of the way.',
+              color=MUTED).pack(anchor='w', pady=(7, 24))
+        tk.Frame(page, height=1, bg=BORDER).pack(fill='x', pady=(0, 24))
+        label(page, 'Local AI', size=13, weight='bold').pack(anchor='w')
+        label(page, 'Ollama model', color=MUTED, size=10).pack(anchor='w', pady=(14, 6))
+        self.entry(page, self.model).pack(fill='x')
+        label(page, 'Example: qwen3:4b   ·   Model must already be installed in Ollama.',
+              color=FAINT, size=9).pack(anchor='w', pady=(7, 25))
+        tk.Frame(page, height=1, bg=BORDER).pack(fill='x', pady=(0, 24))
+        label(page, 'Updates', size=13, weight='bold').pack(anchor='w')
+        label(page, 'Update source', color=MUTED).pack(anchor='w', pady=(14, 6))
+        self.entry(page, self.manifest).pack(fill='x')
+        box = tk.Checkbutton(page, text='Check for updates when Orbit opens',
+                             variable=self.auto_updates, bg=BG, fg=TEXT,
+                             activebackground=BG, activeforeground=TEXT,
+                             selectcolor=PANEL, font=(FONT, 10), bd=0,
+                             highlightthickness=0)
+        box.pack(anchor='w', pady=(18, 20))
+        actions = tk.Frame(page, bg=BG)
+        actions.pack(fill='x')
+        self.button(actions, 'Save settings', self.store_settings, primary=True).pack(side='left')
+        self.button(actions, 'Check for update', self.check_update).pack(side='left', padx=(10, 0))
+        self.update_label = label(page, color=MUTED, size=10, wraplength=580, justify='left')
+        self.update_label.pack(anchor='w', pady=(19, 0))
+        self.update_label.configure(text=self.updates_status.get())
+        self.updates_status.trace_add('write', lambda *_: self.refresh_update_status())
+        label(page, 'Updates are installed only after you approve. Restart to apply.',
+              color=FAINT, size=9).pack(anchor='w', pady=(9, 0))
 
-    def setup_settings(self):
-        ttk.Label(self.tab_settings,text='Settings & Updates',font=('Segoe UI',17,'bold')).pack(anchor='w')
-        ttk.Label(self.tab_settings,text='Private AI chat (runs on your PC)',font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(18,6))
-        ttk.Label(self.tab_settings,text='Install Ollama, then in Command Prompt run: ollama pull qwen3:4b',wraplength=800).pack(anchor='w',pady=(0,8))
-        ttk.Label(self.tab_settings,text='Local model name:').pack(anchor='w')
-        ttk.Entry(self.tab_settings,textvariable=self.model,width=45).pack(anchor='w',pady=(5,9))
-        ttk.Label(self.tab_settings,text='Chats are sent only to the AI service on this PC (127.0.0.1). The model must be downloaded once; processing speed depends on your PC.',wraplength=800).pack(anchor='w')
-        ttk.Separator(self.tab_settings,orient='horizontal').pack(fill='x',pady=20)
-        ttk.Label(self.tab_settings,text='Install updates inside Orbit',font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(0,6))
-        ttk.Label(self.tab_settings,text='Update manifest URL (HTTPS):').pack(anchor='w')
-        ttk.Entry(self.tab_settings,textvariable=self.manifest).pack(fill='x',pady=(5,9))
-        ttk.Label(self.tab_settings,text='Requires a trusted published manifest with version, url, and sha256. A source is not yet configured.',wraplength=800).pack(anchor='w',pady=(0,8))
-        ttk.Checkbutton(self.tab_settings,text='Automatically check for updates when Orbit starts',variable=self.auto_updates).pack(anchor='w',pady=(0,8))
-        ttk.Label(self.tab_settings,text='New versions are downloaded and installed after you approve. Restart Orbit to use the new version.',wraplength=800).pack(anchor='w',pady=(0,8))
-        ttk.Button(self.tab_settings,text='Save settings',command=self.store_settings).pack(anchor='w')
-        ttk.Button(self.tab_settings,text='Check for Update',command=self.check_update).pack(anchor='w',pady=(10,5))
-        self.update_status=tk.StringVar(value='No update source configured.' if not self.manifest.get() else 'Ready to check for updates.')
-        ttk.Label(self.tab_settings,textvariable=self.update_status,wraplength=800).pack(anchor='w',pady=6)
+    def refresh_update_status(self):
+        if self.view == 'settings' and self.update_label.winfo_exists():
+            self.update_label.configure(text=self.updates_status.get())
+
+    def entry(self, parent, variable):
+        return tk.Entry(parent, textvariable=variable, bg=INPUT, fg=TEXT,
+                        insertbackground=TEXT, relief='flat', highlightthickness=1,
+                        highlightbackground=BORDER, highlightcolor=ACCENT,
+                        font=(FONT, 11), bd=8)
+
+    def button(self, parent, text, command, primary=False):
+        return tk.Button(parent, text=text, command=command, relief='flat', bd=0,
+                         bg=ACCENT if primary else INPUT, fg=SIDE if primary else TEXT,
+                         activebackground='#c3d7cf' if primary else BORDER,
+                         activeforeground=SIDE if primary else TEXT,
+                         padx=18, pady=11, font=(FONT, 10, 'bold' if primary else 'normal'),
+                         cursor='hand2')
 
     def store_settings(self):
-        save_settings({'model':self.model.get().strip(),'update_manifest':self.manifest.get().strip(),'auto_check_updates':self.auto_updates.get()})
-        messagebox.showinfo('Saved','Local model and update URL saved.')
+        try:
+            save_settings({'model': self.model.get().strip() or DEFAULT_MODEL,
+                           'update_manifest': self.manifest.get().strip(),
+                           'auto_check_updates': self.auto_updates.get()})
+            self.updates_status.set('Settings saved.')
+        except OSError as exc:
+            messagebox.showerror('Could not save settings', str(exc))
 
     def check_update(self, silent=False):
-        url=self.manifest.get().strip()
+        url = self.manifest.get().strip()
         if not url.startswith('https://'):
-            if not silent: messagebox.showerror('HTTPS required','Enter the HTTPS URL of your update manifest.')
+            if not silent:
+                messagebox.showerror('Update source', 'Enter an HTTPS update manifest URL.')
             return
-        self.update_status.set('Checking for update…')
-        def worker():
-            try:
-                with urllib.request.urlopen(url,timeout=15) as f:
-                    manifest=json.loads(f.read(100_000))
-                version=str(manifest['version']); source=str(manifest['url']); digest=str(manifest['sha256']).lower()
-                if not re.fullmatch('[a-f0-9]{64}',digest) or not source.startswith('https://'):
-                    raise ValueError('Manifest requires valid HTTPS url and SHA-256.')
-                # Don't offer older releases or re-install current version.
-                if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-                    raise ValueError('Invalid semantic version in manifest.')
-                if tuple(map(int, version.split('.'))) <= tuple(map(int, APP_VERSION.split('.'))):
-                    self.root.after(0,lambda:self.update_status.set('You already have version '+APP_VERSION+'.'));return
-                self.root.after(0,lambda:self.offer_update(version,source,digest))
-            except Exception as e:
-                self.root.after(0,lambda:self.update_status.set('Update check failed: '+str(e)))
-        threading.Thread(target=worker,daemon=True).start()
+        self.updates_status.set('Checking for updates…')
 
-    def offer_update(self,version,source,digest):
-        self.update_status.set(f'Available: {version}; installed: {APP_VERSION}')
-        if not messagebox.askyesno('Install update?',f'Download and install Orbit version {version}?\n\nSource: {source}\n\nA SHA-256 hash will be verified. The app needs restarting afterward. Only use an update URL you trust.'):
-            return
-        self.update_status.set('Downloading and verifying…')
         def worker():
             try:
-                # Only update the local source file, never execute downloaded data immediately.
-                with urllib.request.urlopen(source,timeout=25) as f: blob=f.read(2_000_001)
-                if len(blob)>2_000_000:raise ValueError('Update too large.')
-                if hashlib.sha256(blob).hexdigest()!=digest:raise ValueError('SHA-256 mismatch. Update rejected.')
+                with urllib.request.urlopen(url, timeout=15) as response:
+                    manifest = json.loads(response.read(100_000))
+                version = str(manifest['version'])
+                source = str(manifest['url'])
+                digest = str(manifest['sha256']).lower()
+                if not re.fullmatch('[a-f0-9]{64}', digest) or not source.startswith('https://'):
+                    raise ValueError('Invalid update source or SHA-256 digest.')
+                if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+                    raise ValueError('Invalid update version.')
+                newer = tuple(map(int, version.split('.'))) > tuple(map(int, APP_VERSION.split('.')))
+                if not newer:
+                    self.root.after(0, lambda: self.updates_status.set('Up to date · v' + APP_VERSION))
+                else:
+                    self.root.after(0, lambda: self.offer_update(version, source, digest))
+            except Exception as exc:
+                detail = str(exc)
+                self.root.after(0, lambda: self.updates_status.set('Update check failed: ' + detail))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def offer_update(self, version, source, digest):
+        self.updates_status.set(f'New version available: {version}')
+        if not messagebox.askyesno('Orbit update',
+            f'Install Orbit {version}?\n\nThe download will be checked against its SHA-256 hash.\nRestart Orbit to use it.\n\nOnly approve updates from a source you trust.'):
+            return
+        self.updates_status.set('Downloading update…')
+
+        def worker():
+            try:
+                with urllib.request.urlopen(source, timeout=25) as response:
+                    blob = response.read(2_000_001)
+                if len(blob) > 2_000_000:
+                    raise ValueError('Update is too large.')
+                if hashlib.sha256(blob).hexdigest() != digest:
+                    raise ValueError('SHA-256 mismatch. Update cancelled.')
                 compile(blob, '<orbit-update>', 'exec')
-                target=Path(__file__).resolve()
-                backup=target.with_suffix(target.suffix+'.bak')
-                temp=target.with_suffix(target.suffix+'.new')
+                target = Path(__file__).resolve()
+                backup = target.with_suffix(target.suffix + '.bak')
+                temp = target.with_suffix(target.suffix + '.new')
                 temp.write_bytes(blob)
-                if target.exists(): backup.write_bytes(target.read_bytes())
-                os.replace(temp,target)
-                result='Updated to '+version+'. Close Orbit and reopen it. Backup: '+backup.name
-            except Exception as e:result='Update failed: '+str(e)
-            self.root.after(0,lambda:self.update_status.set(result))
-        threading.Thread(target=worker,daemon=True).start()
+                if target.exists():
+                    backup.write_bytes(target.read_bytes())
+                os.replace(temp, target)
+                result = f'Installed {version}. Close and reopen Orbit. Backup saved.'
+            except Exception as exc:
+                result = 'Update failed: ' + str(exc)
+            self.root.after(0, lambda: self.updates_status.set(result))
+        threading.Thread(target=worker, daemon=True).start()
+
 
 if __name__ == '__main__':
-    root=tk.Tk();Orbit(root);root.mainloop()
+    root = tk.Tk()
+    Orbit(root)
+    root.mainloop()
